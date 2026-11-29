@@ -301,7 +301,9 @@ const SPOOF_BODY = String.raw`"use strict";
             try {
               if (!noisedChannels.has(data)) {
                 noisedChannels.add(data);
-                for (var i = 0; i < data.length; i += 500) data[i] = data[i] + (stableNoise(i) - 0.5) * 1e-7;
+                // Every 10th sample, ±5e-7: with one sample per 500 at ±5e-8 the float32
+                // steps left only a handful of values and profiles shared one.
+                for (var i = 0; i < data.length; i += 10) data[i] = data[i] + (stableNoise(i) - 0.5) * 1e-6;
               }
             } catch (_) {}
             return data;

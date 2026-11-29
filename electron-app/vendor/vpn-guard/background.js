@@ -64,6 +64,27 @@ async function restartStuckVpn(now) {
   return vpns.map((e) => e.name).join(", ");
 }
 
+// The app rewrote the fingerprint for a new VPN exit (time zone, location).
+// Switching "Profile Runtime" off and on makes the browser read it again; sites
+// stay blocked meanwhile so no page loads with the old or no fingerprint.
+async function reloadFingerprint(version) {
+  const { fpv = 0 } = await chrome.storage.session.get("fpv");
+  if (version <= fpv) return;
+  await block();
+  let note = "no Profile Runtime";
+  for (const e of await chrome.management.getAll()) {
+    if (e.name !== "Profile Runtime" || !e.enabled) continue;
+    try { await chrome.management.setEnabled(e.id, false); await chrome.management.setEnabled(e.id, true); note = "reloaded"; } catch (err) { note = String(err && err.message || err); }
+  }
+  await chrome.storage.session.set({ fpv: version, fpNote: "v" + version + " " + note });
+}
+
+// The VPN's server refused its login (PIA: saved token expired or logged out
+// elsewhere). The VPN extension then cancels the login and Chrome reports this.
+chrome.webRequest.onErrorOccurred.addListener((e) => {
+  if (e.error === "net::ERR_PROXY_AUTH_UNSUPPORTED") chrome.storage.session.set({ authFailAt: Date.now() });
+}, { urls: ["<all_urls>"] });
+
 let checking = null;
 async function check() {
   if (checking) return checking;
@@ -88,6 +109,9 @@ async function check() {
     if (vpnOn && !ip) restarted = await restartStuckVpn(Date.now()).catch(() => "");
     else if (ip) await chrome.storage.session.set({ badSince: 0 });
     let safe = vpnOn && Boolean(ip) && ip !== cfg.realIp;
+    const { authFailAt = 0 } = await chrome.storage.session.get("authFailAt");
+    const loginRejected = !ip && Date.now() - authFailAt < 90000;
+    if (ip && authFailAt) await chrome.storage.session.set({ authFailAt: 0 });
     // Team IP check (Privacy Shield): another open profile of the team on this
     // exact IP. If the app cannot be reached, only the VPN check applies.
     let sharedWith = "";
@@ -95,6 +119,7 @@ async function check() {
       try {
         const r = await (await fetch(cfg.statusUrl + "allowed?ip=" + encodeURIComponent(ip), { cache: "no-store" })).json();
         if (r && r.ok === false) { sharedWith = r.inUseBy || "another profile"; safe = false; }
+        else if (r && r.fpVersion) await reloadFingerprint(r.fpVersion);
       } catch (_) {}
     }
     await (safe ? allow() : block());
@@ -102,11 +127,12 @@ async function check() {
     await chrome.action.setBadgeBackgroundColor({ color: safe ? "#16a34a" : sharedWith ? "#d97706" : "#dc2626" });
     await chrome.action.setTitle({ title: safe ? `VPN connected — ${ip}`
       : sharedWith ? `IP ${ip} is in use by "${sharedWith}". Pick a different city in your VPN extension. Websites are blocked.`
+      : loginRejected ? "VPN login expired — log out of your VPN extension and log back in. Websites are blocked."
       : "VPN not connected — websites are blocked. Connect in your VPN extension." });
     await chrome.storage.session.set({ ip, safe, sharedWith, at: Date.now() });
     // Shown on the connection page and written to the app log, so a block can be explained.
     if (cfg.statusUrl) {
-      fetch(cfg.statusUrl + "guard-state", { method: "POST", body: JSON.stringify({ vpnOn, control, mode, ip, via, ipError: ipError || "", restarted, realIp: ip && ip === cfg.realIp, sharedWith, safe }) }).catch(() => {});
+      fetch(cfg.statusUrl + "guard-state", { method: "POST", body: JSON.stringify({ vpnOn, control, mode, ip, via, ipError: ipError || "", restarted, fp: (await chrome.storage.session.get("fpNote")).fpNote || "", realIp: ip && ip === cfg.realIp, sharedWith, loginRejected, safe }) }).catch(() => {});
     }
   })().finally(() => { checking = null; });
   return checking;
@@ -121,10 +147,17 @@ async function check() {
 async function reviveExtensions() {
   if ((await chrome.storage.session.get("revived")).revived) return;
   await chrome.storage.session.set({ revived: true });
-  for (const e of await chrome.management.getAll()) {
+  const all = await chrome.management.getAll();
+  // Guards from older app versions (other folders) that Brave still remembers:
+  // switch them off first. Two guards toggling each other killed one mid-loop and
+  // left the VPN extension switched off (live finding).
+  for (const e of all) {
+    if (e.id !== chrome.runtime.id && e.name === "VPN Guard" && e.enabled) await chrome.management.setEnabled(e.id, false).catch(() => {});
+  }
+  for (const e of all) {
     // "Profile Runtime" = the fingerprint extension: no background to revive, and
     // switching it off even briefly could let a page load unspoofed.
-    if (e.id === chrome.runtime.id || !e.enabled || e.type !== "extension" || e.name === "Profile Runtime") continue;
+    if (e.id === chrome.runtime.id || !e.enabled || e.type !== "extension" || e.name === "Profile Runtime" || e.name === "VPN Guard") continue;
     try { await chrome.management.setEnabled(e.id, false); await chrome.management.setEnabled(e.id, true); } catch (_) {}
   }
 }

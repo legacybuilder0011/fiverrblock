@@ -1892,7 +1892,10 @@ async function recordBrowserVpnExit(profileId, ip, launchedTz) {
   } });
   const fp = profile.fingerprint || {};
   const tzFollowsVpn = !fp.timezone || fp.timezone === "auto";
-  return { country: n.country, city: n.city, needsRestart: Boolean(tzFollowsVpn && n.timezone && launchedTz && n.timezone !== launchedTz) };
+  // Real Brave/Chrome: the fingerprint extension follows a new zone live (onExit).
+  // Patched Chromium sets its zone at start, so that one still needs a restart.
+  const live = !realBrowser.isPatchedChromium(profile.engine);
+  return { country: n.country, city: n.city, needsRestart: Boolean(!live && tzFollowsVpn && n.timezone && launchedTz && n.timezone !== launchedTz) };
 }
 
 // Start failures go to the account's app_failures table so problems on any PC
@@ -2436,12 +2439,43 @@ async function openProfileWindow(profileId, customUrl, options = {}) {
       // VPN is on. The page continues to what the profile was going to open.
       const next = (customUrl ? [customUrl] : ((profile.session && profile.session.tabs) || []).map((t) => t && t.url))
         .filter((u) => /^https?:\/\//i.test(String(u || ""))).slice(0, 12);
+      // The VPN extension can pick another server (and time zone) on every
+      // connect, so time zone and location always follow its exit.
+      const fpNow = profile.fingerprint || {};
+      if (fpNow.timezone !== "auto" || fpNow.geolocation !== "auto") {
+        profile = store.updateProfile(profile.id, { fingerprint: { timezone: "auto", geolocation: "auto" } }) || profile;
+      }
       const launchedTz = (store.buildConfigFromProfile(profile) || {}).timezone || "";
+      // Each new exit IP: look up its place, rewrite the fingerprint extension if
+      // the time zone / location changed, and bump fpVersion so the guard reloads
+      // it before it lets websites load.
+      let fpIp = "", fpVersion = 0, fpApply = Promise.resolve(0);
+      const fpOf = (p) => { const c = (p && store.buildConfigFromProfile(p)) || {}; return JSON.stringify([c.timezone, c.geo, c.languages]); };
+      const onExit = (ip) => {
+        if (ip === fpIp) return fpApply;
+        fpIp = ip;
+        const work = (async () => {
+          const cur = () => store.getProfiles().find((p) => p.id === profile.id);
+          const before = fpOf(cur());
+          const n = await recordBrowserVpnExit(profile.id, ip, launchedTz);
+          if (!n || !n.country) { fpIp = ""; return fpVersion; }
+          const now = cur();
+          if (now && fpOf(now) !== before && realBrowser.refreshFingerprintExtension(now)) {
+            fpVersion++;
+            logError(`vpn exit profile=${profile.id} ip=${ip} ${n.city || ""}, ${n.country}: fingerprint now ${fpOf(now).slice(0, 120)} v${fpVersion}`);
+          }
+          return fpVersion;
+        })();
+        // Never hold the guard longer than 10 s on a slow lookup; retry next check.
+        fpApply = Promise.race([work, new Promise((r) => setTimeout(() => { if (fpIp === ip) fpIp = ""; r(fpVersion); }, 10000))]);
+        return fpApply;
+      };
       launchUrl = await browserVpn.connectionPage({
         extension: vpnLaunch.name, realIp: vpnLaunch.ip, next,
-        onConnected: (ip) => recordBrowserVpnExit(profile.id, ip, launchedTz),
+        onConnected: (ip) => onExit(ip).then(() => recordBrowserVpnExit(profile.id, ip, launchedTz)),
         checkIp: (ip) => teamProfileOnIp(profile.id, ip),
-        onGuardState: (g) => logError(`vpn guard profile=${profile.id} vpnOn=${g.vpnOn} control=${g.control} mode=${g.mode} ip=${g.ip ? "set via " + g.via : "none"} ipError=${g.ipError || "-"} shared=${g.sharedWith || "-"} safe=${g.safe}${g.restarted ? " RESTARTED " + g.restarted : ""}`),
+        onExit,
+        onGuardState: (g) => logError(`vpn guard profile=${profile.id} vpnOn=${g.vpnOn} control=${g.control} mode=${g.mode} ip=${g.ip ? "set via " + g.via : "none"} ipError=${g.ipError || "-"} shared=${g.sharedWith || "-"} safe=${g.safe} fp=${g.fp || "-"}${g.loginRejected ? " LOGIN-REJECTED" : ""}${g.restarted ? " RESTARTED " + g.restarted : ""}`),
         onGuardMissing: (what) => {
           logError(`vpn guard not running (${what}) profile=${profile.id} engine=${profile.engine}${options.guardRetried ? "" : " - reopening the browser once"}`);
           // Live finding: some Brave starts run no extension background at all

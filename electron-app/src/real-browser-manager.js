@@ -1051,7 +1051,18 @@ function cloudLaunchSpec(profile, cfg) {
   };
 }
 
+// Rewrite a running profile's fingerprint extension from its current settings
+// (the VPN guard reloads it). False when the engine has no extension.
+function refreshFingerprintExtension(profile) {
+  const engine = isRealBrowserEngine(profile.engine) ? profile.engine : "real-chrome";
+  const cfg = resolveConfig(profile);
+  if (!cfg || cfg.enabled === false || !engineSupportsExtensionSpoof(engine)) return false;
+  const patched = isPatchedChromium(engine);
+  return Boolean(fpExtension.writeExtension(profile.id, cfg, fingerprintExtDir(profile.id, engine), { gpuGeoOnly: patched, realBrowser: !patched }));
+}
+
 module.exports = {
+  refreshFingerprintExtension,
   closeAllAndSettle,
   patchedSupported,
   patchedFingerprintArgs,

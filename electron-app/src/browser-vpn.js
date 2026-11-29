@@ -50,8 +50,21 @@ function launchVersion(base, now = Date.now()) {
 // connection page (the guard asks it whether the exit IP is free for the team).
 function writeGuard(profileId, ip, statusUrl) {
   const src = path.join(__dirname, "..", "vendor", "vpn-guard").replace(/app\.asar([\\/])/, "app.asar.unpacked$1");
-  const dest = path.join(app.getPath("userData"), "vpn-guard", String(profileId).replace(/[^\w-]/g, "_"));
+  // One folder per guard code version. Live finding (Brave 158): on a version
+  // bump Brave kept running the OLD cached background script from the same
+  // folder, so guard fixes never reached existing profiles. A new folder is a
+  // new extension to Brave and always runs the current code.
+  const hash = crypto.createHash("sha1");
+  for (const name of ["background.js", "block.json", "manifest.json"]) hash.update(fs.readFileSync(path.join(src, name)));
+  const build = hash.digest("hex").slice(0, 10);
+  const base = path.join(app.getPath("userData"), "vpn-guard", String(profileId).replace(/[^\w-]/g, "_"));
+  const dest = path.join(base, build);
   fs.mkdirSync(dest, { recursive: true });
+  try {
+    // Older guards: other build folders, and the files of the pre-folder layout
+    // (Brave reloads a remembered unpacked extension while its files exist).
+    for (const d of fs.readdirSync(base, { withFileTypes: true })) if (d.name !== build) fs.rmSync(path.join(base, d.name), { recursive: true, force: true });
+  } catch (_) {}
   for (const name of ["background.js", "block.json"]) fs.copyFileSync(path.join(src, name), path.join(dest, name));
   const manifest = JSON.parse(fs.readFileSync(path.join(src, "manifest.json"), "utf8"));
   // A new version on every launch. Brave/Chrome sometimes lose an extension's
@@ -97,6 +110,12 @@ async function showGuard() {
     if (g.vpnOn) parts.push(g.ip ? "IP " + g.ip + " via " + g.via : "IP check failed: " + (g.ipError || "no answer"));
     if (g.restarted) parts.push(g.restarted + " was not passing traffic, restarted it");
     if (g.realIp) parts.push("that is this PC's own IP");
+    if (g.loginRejected) parts.push("VPN server refused the login");
+    if (g.loginRejected && !g.safe) {
+      document.getElementById("h").textContent = "${s.extension} login expired";
+      document.getElementById("h").className = "warn";
+      document.getElementById("p").innerHTML = "The VPN server refused this profile's saved login, so the VPN cannot connect. Open <b>${s.extension}</b>, <b>Log out</b>, then <b>log back in</b> and connect. If your team shares one VPN account, a login on another profile or device can log this one out.";
+    }
     if (g.sharedWith) parts.push("IP in use by " + g.sharedWith);
     parts.push(g.safe ? "websites allowed" : "websites blocked");
     document.getElementById("g").textContent = "VPN Guard: " + parts.join(" · ");
@@ -182,10 +201,13 @@ function ensureServer() {
     // Asked by the page and by the guard extension (hence the CORS header).
     if (String(action).startsWith("allowed")) {
       const ip = new URL(req.url, "http://x").searchParams.get("ip") || "";
-      Promise.resolve(s.checkIp ? s.checkIp(ip) : null).catch(() => null).then((holder) => {
+      // onExit makes the fingerprint follow this IP; fpVersion goes up each time
+      // the extension was rewritten, and the guard reloads it before unblocking.
+      const exit = s.onExit && ip && ip !== s.realIp ? s.onExit(ip) : 0;
+      Promise.all([s.checkIp ? s.checkIp(ip) : null, exit].map((p) => Promise.resolve(p).catch(() => null))).then(([holder, fpVersion]) => {
         res.setHeader("Content-Type", "application/json");
         res.setHeader("Access-Control-Allow-Origin", "*");
-        res.end(JSON.stringify(holder ? { ok: false, inUseBy: holder.name, device: holder.device } : { ok: true }));
+        res.end(JSON.stringify(holder ? { ok: false, inUseBy: holder.name, device: holder.device } : { ok: true, fpVersion: fpVersion || 0 }));
       });
       return;
     }
@@ -231,10 +253,10 @@ function ensureServer() {
 
 // Returns the URL the profile should open first. onConnected(ip) resolves to
 // { country, city, needsRestart }.
-async function connectionPage({ extension, realIp: ip, next, onConnected, checkIp, onGuardMissing, onGuardState }) {
+async function connectionPage({ extension, realIp: ip, next, onConnected, checkIp, onExit, onGuardMissing, onGuardState }) {
   const port = await ensureServer();
   const token = crypto.randomBytes(12).toString("hex");
-  sessions.set(token, { extension: String(extension).replace(/[<>&"]/g, ""), realIp: ip, next: next || [], onConnected, checkIp, onGuardMissing, onGuardState });
+  sessions.set(token, { extension: String(extension).replace(/[<>&"]/g, ""), realIp: ip, next: next || [], onConnected, checkIp, onExit, onGuardMissing, onGuardState });
   return `http://127.0.0.1:${port}/${token}/`;
 }
 
